@@ -1,0 +1,5 @@
+# Locale-sensitive APIs required by PostgreSQL but not present in every
+# compatcollation version map yet.  If PostgreSQL imports one of these, the
+# import must resolve to COMPATCOLL_1.0.
+strftime_l
+wcsftime_l

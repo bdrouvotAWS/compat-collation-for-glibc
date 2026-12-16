@@ -1,0 +1,140 @@
+name: PostgreSQL symbol compatibility
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Detect API drift on PostgreSQL stable branches even when this repository
+    # has not changed.
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      versions: ${{ steps.set-versions.outputs.versions }}
+    steps:
+      - id: set-versions
+        shell: sh
+        run: |
+          curl -fsS --retry 3 https://www.postgresql.org/versions.json > versions.json
+          VERSIONS=$(jq -c '[.[] | select(.supported == true) | {branch: ("REL_" + (.major | tostring) + "_STABLE"), major: .major}]' versions.json)
+          echo "versions=$VERSIONS" >> "$GITHUB_OUTPUT"
+
+  build-compatcollation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout compatcollation
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build compatcollation RPM on Amazon Linux 2
+        shell: sh
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            amazonlinux:2 \
+            /bin/bash -euxo pipefail -c '
+              yum install -y \
+                audit-libs-devel binutils bison bzip2 cpio cpp diffutils \
+                elfutils flex gawk gcc gcc-c++ gd-devel gettext git gzip \
+                kernel-headers libcap-devel libpng-devel libselinux-devel \
+                make nss-devel patch procps-ng python rpm-build rsync sed \
+                systemd systemtap-sdt-devel tar util-linux which xz zlib-devel
+              git config --global --add safe.directory /workspace
+              ./glibc-compatcollation.sh build
+              mkdir -p /workspace/compat-rpm
+              find /root/rpmbuild/RPMS -type f \
+                -name "glibc-compatcollation*.rpm" \
+                -exec cp "{}" /workspace/compat-rpm/ ";"
+            '
+
+      - name: Upload compatcollation RPM
+        uses: actions/upload-artifact@v7
+        with:
+          name: compatcollation-rpm
+          path: compat-rpm/*.rpm
+          retention-days: 1
+
+  check-postgres-symbols:
+    needs: [setup-matrix, build-compatcollation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJson(needs.setup-matrix.outputs.versions) }}
+
+    steps:
+      - name: Checkout compatcollation
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download compatcollation RPM
+        uses: actions/download-artifact@v7
+        with:
+          name: compatcollation-rpm
+          path: compat-rpm
+
+      - name: Build PostgreSQL and check its imported symbols
+        shell: sh
+        run: |
+          mkdir -p generated-manifests
+          docker run --rm \
+            -e PG_BRANCH='${{ matrix.version.branch }}' \
+            -e PG_MAJOR='${{ matrix.version.major }}' \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            amazonlinux:2 \
+            /bin/bash -euxo pipefail -c '
+              yum install -y \
+                binutils bison cpio diffutils flex gcc git libicu-devel make \
+                perl pkgconfig rpm-build
+
+              mkdir -p /tmp/compat-root
+              cd /tmp/compat-root
+              rpm2cpio /workspace/compat-rpm/*.rpm | cpio -idm --quiet
+              compat_lib=$(find /tmp/compat-root -type f \
+                -name "libcompatcollation*.so" -print -quit)
+              test -n "$compat_lib"
+              compat_dir=$(dirname "$compat_lib")
+              compat_name=$(basename "$compat_lib")
+
+              git clone --depth 1 --branch "$PG_BRANCH" \
+                https://github.com/postgres/postgres.git /tmp/postgres
+              mkdir -p /tmp/postgres-build
+              cd /tmp/postgres-build
+              LDFLAGS="-L$compat_dir -Wl,-rpath,$compat_dir" \
+              LIBS="-Wl,--no-as-needed -Wl,-l:$compat_name" \
+                /tmp/postgres/configure \
+                  --without-readline \
+                  --without-zlib \
+                  --disable-nls \
+                  --enable-debug \
+                  --enable-cassert
+              make -j2
+
+              SYMBOL_MANIFEST_OUT="/workspace/generated-manifests/postgres-$PG_MAJOR.x86_64.imports" \
+                /workspace/ci/check-postgres-symbols.sh \
+                  /tmp/postgres-build/src/backend/postgres \
+                  "/workspace/ci/postgres-symbol-manifests/postgres-$PG_MAJOR.x86_64.imports" \
+                  /workspace/devel/glibc-2.26-193-ga0bc5dd3be/compatcollation/libcompatcollation.map \
+                  /workspace/ci/additional-compat-symbols.txt
+            '
+
+      - name: Upload generated symbol manifest
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: postgres-symbol-manifest-${{ matrix.version.major }}
+          path: generated-manifests
+          retention-days: 7
