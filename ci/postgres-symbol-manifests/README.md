@@ -25,9 +25,3 @@ The initial manifests were generated from these PostgreSQL commits:
 | 18 | `42d3d780a139e5736b54046c1787f983a868e5c2` |
 | 19 | `b9d324d9ae371da31dd119527555078e3b308dbd` |
 
-On this CI-only branch, the PostgreSQL 18 and 19 jobs deliberately report
-`strftime_l@GLIBC_2.3`: the policy check requires `COMPATCOLL_1.0`.  This is
-the gap fixed by awslabs/compat-collation-for-glibc#10 for the 2.17 package;
-the equivalent version-map change must be combined with this proposal before
-those jobs can pass.  After doing that, update the two manifest lines as part
-of the same change.
